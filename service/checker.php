@@ -27,8 +27,9 @@ class checker
 	];
 
 	/** Code patterns typical of web shells, injected code and crypto-miners. */
-	/** Lines kept per item. The page shows the first 25 and the rest behind "Show more", Copy report has them all. */
-	const LIST_KEEP = 200;
+	/** Lines kept per item. The page shows the first 25 and the rest behind "Show more", Copy report has them all.
+	 * Every file is checked whatever this is. It's only a safety limit on how much is stored, far above what a board normally shows. */
+	const LIST_KEEP = 5000;
 
 	/** Changed images are counted on one line rather than listed: styles often replace smilies and icons. */
 	const IMAGE = '/\.(gif|png|jpe?g|webp|bmp|ico)$/i';
@@ -260,9 +261,11 @@ class checker
 		$now = time();
 		$latest = 0;
 		$late = $stopped = [];
+		// only jobs phpBB still has: an extension that is switched off or removed leaves its last-run setting behind
+		$known = $this->job_settings();
 		foreach ($this->config as $name => $value)
 		{
-			if (substr($name, -8) !== '_last_gc')
+			if (substr($name, -8) !== '_last_gc' || ($known !== null && !isset($known[$name])))
 			{
 				continue;
 			}
@@ -301,9 +304,15 @@ class checker
 		{
 			$list[] = ['key' => 'CALADRIUS_CRON_LOCK', 'args' => [['ago' => $now - (int) $lock[0]]]];
 		}
-		// a job that crashes every run, so the jobs after it never run
 		$watch = $this->scheduler_watch();
-		if ($watch && $watch['stuck'])
+		if ($stopped && $now - $latest > 3 * 86400)
+		{
+			// nothing at all has run for days: the scheduler itself isn't running, it isn't one job failing
+			array_unshift($list, ['key' => $this->config['use_system_cron'] ? 'CALADRIUS_CRON_NONE_SYSTEM' : 'CALADRIUS_CRON_NONE_WEB',
+				'args' => [['ago' => $now - $latest]]]);
+		}
+		// a job that crashes every run, so the jobs before it still run and the ones after it never do
+		else if ($watch && $watch['stuck'] && $watch['running'])
 		{
 			array_unshift($list, ['key' => 'CALADRIUS_CRON_STOPS_AT', 'args' => [$watch['stuck'], ['ago' => $watch['waiting']], count($watch['after'])]],
 				['key' => 'CALADRIUS_CRON_STOPS_HELP']);
@@ -390,6 +399,39 @@ class checker
 			'waiting'	=> $first ? $now - ($last[$first] ?: (int) $lock[0]) : 0,
 			'running'	=> $latest && $now - $latest < 7200,
 		];
+	}
+
+	/**
+	 * The last-run settings ("<job>_last_gc") of the jobs phpBB has now and can run, as [setting => true],
+	 * or null when phpBB's scheduler can't be asked (then every setting counts, as before).
+	 */
+	protected function job_settings()
+	{
+		if (!$this->container || !$this->container->has('cron.manager'))
+		{
+			return null;
+		}
+		try
+		{
+			$known = [];
+			foreach ($this->container->get('cron.manager')->get_tasks() as $task)
+			{
+				if (!$task->is_runnable())
+				{
+					continue;
+				}
+				$key = $this->config_key_for($task->get_name());
+				if ($key)
+				{
+					$known[$key] = true;
+				}
+			}
+			return $known;
+		}
+		catch (\Throwable $e)
+		{
+			return null;
+		}
 	}
 
 	/** The job's own last-run time from the board's settings, or 0 if it keeps none we can match. */
@@ -741,6 +783,9 @@ class checker
 		// store/ is phpBB's private folder. While its .htaccess keeps the web out, copies of
 		// extensions that update tools keep there (Extension Toolbox, for one) are not a way in.
 		$store_blocked = $this->store_blocked();
+		// attachments are kept under a made-up name in the upload folder; remember those with PHP inside to look up
+		$attach_dir = trim((string) $this->config['upload_path'], '/') ?: 'files';
+		$hidden = [];
 		foreach ($dirs as $d)
 		{
 			foreach ($this->walk($d) as $f)
@@ -779,9 +824,21 @@ class checker
 					$src = (string) @file_get_contents($this->root . $f);
 					if (preg_match('/<\?php|<\?=\s*\$/i', $src))
 					{
+						if (dirname($f) === $attach_dir)
+						{
+							$hidden[count($list)] = preg_replace('/^thumb_/', '', basename($f));
+						}
 						$list[] = ['key' => 'CALADRIUS_UPLOADS_HIDDEN', 'args' => [$f]];
 					}
 				}
+			}
+		}
+		foreach ($this->attachments(array_unique($hidden)) as $physical => $row)
+		{
+			foreach (array_keys($hidden, $physical, true) as $i)
+			{
+				$list[$i] = $row ? ['key' => 'CALADRIUS_UPLOADS_HIDDEN_' . $row[0], 'args' => array_merge([$list[$i]['args'][0]], $row[1])]
+					: ['key' => 'CALADRIUS_UPLOADS_HIDDEN_NONE', 'args' => [$list[$i]['args'][0]]];
 			}
 		}
 		$state = $list ? 'bad' : ($backups ? 'warn' : 'ok');
@@ -791,6 +848,47 @@ class checker
 			$list[] = ['key' => 'CALADRIUS_UPLOADS_BACKUP', 'args' => [$b]];
 		}
 		return $this->item('uploads', $state, [$files, count($backups)], $list);
+	}
+
+	/**
+	 * What phpBB knows about attachments stored under these names, as [physical name => [kind, args] or null].
+	 * kind is POST (args: real name, post id), PM (args: real name) or ORPHAN (args: real name, uploaded but never posted).
+	 * Returns nothing for a name if the table can't be read.
+	 */
+	protected function attachments(array $names)
+	{
+		$found = [];
+		foreach (array_chunk(array_values($names), 500) as $chunk)
+		{
+			$sql = 'SELECT physical_filename, real_filename, post_msg_id, in_message, is_orphan
+				FROM ' . $this->prefix . 'attachments
+				WHERE ' . $this->db->sql_in_set('physical_filename', $chunk);
+			$result = $this->db->sql_query($sql);
+			while ($row = $this->db->sql_fetchrow($result))
+			{
+				// phpBB keeps the name HTML-escaped already, escape it once more only if it somehow isn't
+				$real = htmlspecialchars(htmlspecialchars_decode((string) $row['real_filename'], ENT_QUOTES), ENT_QUOTES, 'UTF-8');
+				if ($row['is_orphan'])
+				{
+					$found[$row['physical_filename']] = ['ORPHAN', [$real]];
+				}
+				else if ($row['in_message'])
+				{
+					$found[$row['physical_filename']] = ['PM', [$real]];
+				}
+				else
+				{
+					$found[$row['physical_filename']] = ['POST', [$real, (int) $row['post_msg_id']]];
+				}
+			}
+			$this->db->sql_freeresult($result);
+		}
+		$out = [];
+		foreach ($names as $n)
+		{
+			$out[$n] = isset($found[$n]) ? $found[$n] : null;
+		}
+		return $out;
 	}
 
 	/** True when store/.htaccess keeps the web out, as the one phpBB ships does. */
@@ -830,6 +928,25 @@ class checker
 		return (bool) preg_match('/(AddHandler|SetHandler|AddType|ForceType|php_value|php_flag|php_admin|auto_prepend|auto_append|ExecCGI|allow_url_include)/i', $src);
 	}
 
+	/**
+	 * PHP source with its comments blanked out (newlines kept), so a pattern in commented-out code
+	 * isn't reported. Everything outside the PHP tags is kept as it is.
+	 */
+	protected function without_comments($src)
+	{
+		$out = '';
+		foreach (token_get_all($src) as $t)
+		{
+			if (is_array($t) && ($t[0] === T_COMMENT || $t[0] === T_DOC_COMMENT))
+			{
+				$out .= str_repeat("\n", substr_count($t[1], "\n")) . ' ';
+				continue;
+			}
+			$out .= is_array($t) ? $t[1] : $t;
+		}
+		return $out;
+	}
+
 	/** Web-shell and crypto-miner patterns in PHP, JS and HTML that isn't part of the official package. */
 	protected function shells()
 	{
@@ -864,9 +981,20 @@ class checker
 			if (preg_match('/\.(php\d?|phtml|inc)$/i', $f))
 			{
 				$scanned++;
+				$code = null;
 				foreach (self::PATTERNS as $why => $re)
 				{
-					if (preg_match($re, $src))
+					if (!preg_match($re, $src))
+					{
+						continue;
+					}
+					// code patterns only matter outside comments (old code often stays behind commented out),
+					// but a known web shell's name counts anywhere: shells usually carry it in a comment banner
+					if ($why !== 'known web shell' && $code === null)
+					{
+						$code = $this->without_comments($src);
+					}
+					if ($why === 'known web shell' || preg_match($re, $code))
 					{
 						$list[] = ['key' => 'CALADRIUS_SHELLS_FOUND', 'args' => [$f, $why]];
 						break;

@@ -42,6 +42,8 @@ From 0.1.9-dev, an item with a long list shows its first 25 lines and a **Show m
 
 From 0.1.10-dev, when no scheduled job at all has run for days, Caladrius says phpBB's scheduler isn't running, and what to check, instead of blaming one job. Settings left behind by extensions that are switched off or removed aren't listed as stopped jobs. Code checks ignore lines that are commented out (a known web shell's name still counts anywhere in a file). A file in the attachments folder with PHP inside shows the attachment's real name and whether it's in a post, in a private message or was never posted.
 
+From 0.1.11-dev, when the scheduler isn't running and "Run periodic tasks from operating system cron" is off, Caladrius reads your styles' overall_footer.html (and the templates it includes) and says whether the default style has phpBB's scheduler tag. If it doesn't, that's named as the cause. If it does, Caladrius says the style isn't the cause and how to check whether the scheduler's hidden image is being blocked. Other active styles without the tag are listed too. It only reads the style files and never calls the scheduler itself.
+
 Set a **Ticket address** under Settings (for example `https://github.com/owner/repo/issues`) and `#38` in a note links to ticket 38 there. Full `https://` addresses in notes link too. Everything else in a note is shown exactly as typed, never as HTML. Changes to the ticket address are recorded in phpBB's admin log. Caladrius never reads your tickets: the link only opens them.
 
 ## When it runs

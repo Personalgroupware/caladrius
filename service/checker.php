@@ -308,8 +308,14 @@ class checker
 		if ($stopped && $now - $latest > 3 * 86400)
 		{
 			// nothing at all has run for days: the scheduler itself isn't running, it isn't one job failing
-			array_unshift($list, ['key' => $this->config['use_system_cron'] ? 'CALADRIUS_CRON_NONE_SYSTEM' : 'CALADRIUS_CRON_NONE_WEB',
-				'args' => [['ago' => $now - $latest]]]);
+			$head = [['key' => $this->config['use_system_cron'] ? 'CALADRIUS_CRON_NONE_SYSTEM' : 'CALADRIUS_CRON_NONE_WEB',
+				'args' => [['ago' => $now - $latest]]]];
+			if (!$this->config['use_system_cron'])
+			{
+				// visits should run the jobs: say whether the styles put the scheduler's hidden image on the page
+				$head = array_merge($head, $this->scheduler_tag_lines());
+			}
+			$list = array_merge($head, $list);
 		}
 		// a job that crashes every run, so the jobs before it still run and the ones after it never do
 		else if ($watch && $watch['stuck'] && $watch['running'])
@@ -321,6 +327,119 @@ class checker
 
 		$state = $stopped ? 'bad' : (($late || $list) ? 'warn' : 'ok');
 		return $this->item('cron', $state, [['ago' => $now - $latest]], $list);
+	}
+
+	/**
+	 * Lines about phpBB's scheduler tag. With "Run periodic tasks from operating system cron" off, the jobs only run
+	 * from the hidden image that {{ RUN_CRON_TASK }} puts at the bottom of each page, so a style that leaves the tag
+	 * out stops them. Only reads the style files: nothing is requested from the board.
+	 */
+	protected function scheduler_tag_lines()
+	{
+		$lines = $other = [];
+		foreach ($this->scheduler_tag() as $style)
+		{
+			if ($style['default'])
+			{
+				if ($style['has'] === false)
+				{
+					$lines[] = ['key' => 'CALADRIUS_CRON_TAG_MISSING', 'args' => [$style['name'], $style['file']]];
+				}
+				else if ($style['has'] === true)
+				{
+					$lines[] = ['key' => 'CALADRIUS_CRON_TAG_OK', 'args' => [$style['name']]];
+				}
+			}
+			else if ($style['has'] === false)
+			{
+				$other[] = $style['name'];
+			}
+		}
+		if ($other)
+		{
+			$lines[] = ['key' => 'CALADRIUS_CRON_TAG_OTHER', 'args' => [implode(', ', $other)]];
+		}
+		return $lines;
+	}
+
+	/**
+	 * For each active style: ['name', 'default' => is it the board's default style,
+	 * 'has' => true/false, or null when it can't be told, 'file' => the overall_footer.html that was read].
+	 */
+	public function scheduler_tag()
+	{
+		$out = [];
+		$rows = $this->rows('SELECT style_id, style_name, style_path, style_parent_tree FROM ' . $this->prefix . 'styles
+			WHERE style_active = 1 ORDER BY style_id');
+		foreach ($rows as $row)
+		{
+			// a style's own folder first, then its parents, nearest first (the parent tree is stored root first)
+			$chain = array_merge([$row['style_path']], array_reverse(array_filter(explode('/', (string) $row['style_parent_tree']))));
+			$file = $this->style_file($chain, 'overall_footer.html');
+			$out[] = [
+				// phpBB may keep the name HTML-escaped already: escape it exactly once, it goes into the page as it is
+				'name'		=> htmlspecialchars(htmlspecialchars_decode((string) $row['style_name'], ENT_QUOTES), ENT_QUOTES, 'UTF-8'),
+				'default'	=> (int) $row['style_id'] === (int) $this->config['default_style'],
+				'has'		=> $file === null ? null : $this->template_has($chain, $file, 0),
+				'file'		=> htmlspecialchars((string) $file, ENT_QUOTES, 'UTF-8'),
+			];
+		}
+		return $out;
+	}
+
+	/** The template file a style would use (its own, else its nearest parent's), relative to the board, or null. */
+	protected function style_file(array $chain, $name)
+	{
+		$name = ltrim(str_replace('\\', '/', $name), '/');
+		if ($name === '' || strpos($name, '..') !== false || strpos($name, '@') === 0)
+		{
+			return null;
+		}
+		foreach ($chain as $dir)
+		{
+			$path = 'styles/' . $dir . '/template/' . $name;
+			if (is_file($this->root . $path))
+			{
+				return $path;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Does this template, or a template it includes (up to three levels deep), output RUN_CRON_TASK?
+	 * Twig comments don't count. null when an include can't be found and the tag wasn't found elsewhere.
+	 */
+	protected function template_has(array $chain, $file, $depth)
+	{
+		$src = (string) @file_get_contents($this->root . $file);
+		$src = preg_replace('/\{#.*?#\}/s', '', $src);
+		if (preg_match('/\bRUN_CRON_TASK\b/', $src))
+		{
+			return true;
+		}
+		if ($depth >= 3)
+		{
+			return false;
+		}
+		preg_match_all('/\{%-?\s*include\s+[\'"]([^\'"]+)[\'"]|<!--\s*INCLUDE\s+(\S+)\s*-->/i', $src, $m, PREG_SET_ORDER);
+		$unknown = false;
+		foreach ($m as $inc)
+		{
+			$next = $this->style_file($chain, $inc[1] !== '' ? $inc[1] : $inc[2]);
+			if ($next === null)
+			{
+				$unknown = true;
+				continue;
+			}
+			$has = $this->template_has($chain, $next, $depth + 1);
+			if ($has)
+			{
+				return true;
+			}
+			$unknown = $unknown || $has === null;
+		}
+		return $unknown ? null : false;
 	}
 
 	/**
